@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Asku</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #141821; --panel-2: #1a1f2b;
+    --border: #252b3a; --text: #e6e8ee; --muted: #8b93a7;
+    --green: #22c55e; --red: #ef4444; --amber: #f59e0b;
+    --blue: #3b82f6; --gray: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px 16px 60px; }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo { width: 32px; height: 32px; border-radius: 8px;
+    background: linear-gradient(135deg, #3b82f6, #22c55e);
+    display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #0b0d12; }
+  h1 { font-size: 1.15rem; margin: 0; letter-spacing: .2px; }
+  .sub { font-size: .78rem; color: var(--muted); }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-bottom: 16px; }
+  .controls input, .controls button { padding: 9px 12px; font-size: .9rem;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); outline: none; }
+  .controls input:focus { border-color: var(--blue); }
+  .controls button { cursor: pointer; background: var(--blue); border-color: var(--blue); font-weight: 600; }
+  .controls button:hover { filter: brightness(1.1); }
+  .overall { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 16px; }
+  .overall .label { font-size: .75rem; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; }
+  .overall .value { font-size: 1.05rem; font-weight: 700; margin-top: 2px; }
+  .score { font-size: 1.6rem; font-weight: 800; padding: 4px 12px; border-radius: 8px;
+    background: rgba(34,197,94,.12); color: var(--green); }
+  .score.neg { background: rgba(239,68,68,.12); color: var(--red); }
+  .grid { display: grid; gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+    border-left: 4px solid var(--gray); border-radius: 10px; padding: 12px 14px; }
+  .card.LONG { border-left-color: var(--green); }
+  .card.SHORT { border-left-color: var(--red); }
+  .card.NEUTRAL { border-left-color: var(--gray); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .tf { font-weight: 800; font-size: .95rem; background: var(--panel-2);
+    padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); }
+  .tag { font-size: .72rem; font-weight: 700; letter-spacing: .04em;
+    padding: 3px 8px; border-radius: 6px; text-transform: uppercase; }
+  .tag.LONG { background: rgba(34,197,94,.15); color: var(--green); }
+  .tag.SHORT { background: rgba(239,68,68,.15); color: var(--red); }
+  .tag.NEUTRAL { background: rgba(107,114,128,.2); color: #9ca3af; }
+  .tag.HIGH { background: rgba(34,197,94,.25); color: #86efac; }
+  .tag.MEDIUM { background: rgba(245,158,11,.2); color: #fcd34d; }
+  .tag.NONE { background: rgba(107,114,128,.2); color: #9ca3af; }
+  .reason { font-size: .85rem; color: var(--muted); line-height: 1.5; }
+  .reason b { color: var(--text); font-weight: 600; }
+  .levels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+  .lvl { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+  .lvl .k { font-size: .65rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .lvl .v { font-size: .85rem; font-weight: 700; margin-top: 2px; }
+  .bar { height: 6px; border-radius: 3px; background: var(--panel-2); margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--green); }
+  .bar.neg > i { background: var(--red); }
+  footer { margin-top: 24px; font-size: .75rem; color: var(--muted); text-align: center; }
+  @media (max-width: 600px) { .levels { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>
+        <h1>Asku</h1>
+        <div class="sub">Multi-timeframe signal dashboard</div>
+      </div>
+    </div>
+    <div class="sub">market · signals · clarity</div>
+  </header>
+
+  <div class="controls">
+    <input id="sym" value="BTCUSDT" placeholder="Symbol" />
+    <input id="tfs" value="15m,1h,4h,1d" placeholder="Timeframes" />
+    <button onclick="go()">Analyze</button>
+  </div>
+
+  <div class="overall">
+    <div>
+      <div class="label">Overall bias</div>
+      <div class="value" id="overall-text">Enter a symbol and click Analyze</div>
+    </div>
+    <div class="score" id="overall-score">—</div>
+  </div>
+
+  <div class="grid" id="list"></div>
+
+  <footer>Asku · preview of live signals</footer>
+</div>
+
+<script>
+async function go() {
+  const sym = document.getElementById('sym').value.trim();
+  const tfs = document.getElementById('tfs').value.trim();
+  const overallText = document.getElementById('overall-text');
+  const overallScore = document.getElementById('overall-score');
+  overallText.textContent = 'Loading...';
+  overallScore.textContent = '—';
+  document.getElementById('list').innerHTML = '';
+  try {
+    const res = await fetch(`/signal/${encodeURIComponent(sym)}?timeframes=${encodeURIComponent(tfs)}`);
+    const data = await res.json();
+    overallText.textContent = `${data.symbol}: ${data.overall}`;
+    overallScore.textContent = (data.overall_score >= 0 ? '+' : '') + Number(data.overall_score).toFixed(1);
+    overallScore.classList.toggle('neg', data.overall_score < 0);
+    const html = data.timeframes.map(t => {
+      const levels = t.entry
+        ? `<div class="levels">
+             <div class="lvl"><div class="k">Entry</div><div class="v">${t.entry}</div></div>
+             <div class="lvl"><div class="k">Stop</div><div class="v">${t.stop_loss}</div></div>
+             <div class="lvl"><div class="k">T1</div><div class="v">${t.target_1}</div></div>
+             <div class="lvl"><div class="k">T2</div><div class="v">${t.target_2}</div></div>
+           </div>`
+        : '';
+      const pct = Math.min(100, Math.abs(t.weighted_score || 0) / 8 * 100);
+      const bar = `<div class="bar ${(t.weighted_score || 0) < 0 ? 'neg' : ''}"><i style="width:${pct}%"></i></div>`;
+      return `
+        <div class="card ${t.signal}">
+          <div class="card-head">
+            <span class="tf">${t.timeframe}</span>
+            <span class="tag ${t.signal}">${t.signal}</span>
+            <span class="tag ${t.strength || 'NONE'}">${t.strength || ''}</span>
+          </div>
+          <div class="reason">${(t.reasons || []).map(r => `<b>•</b> ${r}`).join(' &nbsp; ')}</div>
+          ${bar}
+          ${levels}
+        </div>`;
+    }).join('');
+    document.getElementById('list').innerHTML = html;
+  } catch (e) {
+    overallText.textContent = 'Error: ' + e.message;
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+tickerflow
+pandas
+numpy
