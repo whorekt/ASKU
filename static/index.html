@@ -22,13 +22,29 @@
     display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #0b0d12; }
   h1 { font-size: 1.15rem; margin: 0; letter-spacing: .2px; }
   .sub { font-size: .78rem; color: var(--muted); }
-  .controls { display: flex; gap: 8px; flex-wrap: wrap; background: var(--panel);
-    border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-bottom: 16px; }
-  .controls input, .controls button { padding: 9px 12px; font-size: .9rem;
-    border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); outline: none; }
+
+  .controls { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 10px; margin-bottom: 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .row + .row { margin-top: 10px; }
+  .controls input { padding: 9px 12px; font-size: .9rem; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    outline: none; flex: 1; min-width: 160px; }
   .controls input:focus { border-color: var(--blue); }
-  .controls button { cursor: pointer; background: var(--blue); border-color: var(--blue); font-weight: 600; }
-  .controls button:hover { filter: brightness(1.1); }
+  .controls button.analyze { padding: 9px 16px; font-size: .9rem; border-radius: 8px;
+    border: 1px solid var(--blue); background: var(--blue); color: #fff;
+    font-weight: 600; cursor: pointer; }
+  .controls button.analyze:hover { filter: brightness(1.1); }
+
+  .tf-label { font-size: .72rem; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .08em; margin-right: 4px; }
+  .tf-chip { padding: 7px 12px; font-size: .82rem; font-weight: 700;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--muted);
+    cursor: pointer; user-select: none; transition: all .12s; }
+  .tf-chip:hover { border-color: #3b4a6b; color: var(--text); }
+  .tf-chip.on { background: rgba(59,130,246,.15); border-color: var(--blue); color: #93c5fd; }
+
   .overall { display: flex; align-items: center; justify-content: space-between; gap: 12px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
     padding: 14px 16px; margin-bottom: 16px; }
@@ -81,9 +97,21 @@
   </header>
 
   <div class="controls">
-    <input id="sym" value="BTCUSDT" placeholder="Symbol" />
-    <input id="tfs" value="15m,1h,4h,1d" placeholder="Timeframes" />
-    <button onclick="go()">Analyze</button>
+    <div class="row">
+      <input id="sym" value="BTCUSDT" placeholder="Symbol" />
+      <button class="analyze" onclick="go()">Analyze</button>
+    </div>
+    <div class="row">
+      <span class="tf-label">Timeframes</span>
+      <div class="tf-chip on" data-tf="1m">1m</div>
+      <div class="tf-chip" data-tf="5m">5m</div>
+      <div class="tf-chip on" data-tf="15m">15m</div>
+      <div class="tf-chip on" data-tf="1h">1h</div>
+      <div class="tf-chip on" data-tf="4h">4h</div>
+      <div class="tf-chip on" data-tf="1d">1d</div>
+      <div class="tf-chip" data-tf="1w">1w</div>
+      <div class="tf-chip" data-tf="1M">1M</div>
+    </div>
   </div>
 
   <div class="overall">
@@ -100,20 +128,41 @@
 </div>
 
 <script>
+// Toggle chips
+document.querySelectorAll('.tf-chip').forEach(chip => {
+  chip.addEventListener('click', () => chip.classList.toggle('on'));
+});
+
+function selectedTimeframes() {
+  return [...document.querySelectorAll('.tf-chip.on')]
+    .map(c => c.dataset.tf)
+    .join(',');
+}
+
 async function go() {
   const sym = document.getElementById('sym').value.trim();
-  const tfs = document.getElementById('tfs').value.trim();
+  const tfs = selectedTimeframes();
   const overallText = document.getElementById('overall-text');
   const overallScore = document.getElementById('overall-score');
+
+  if (!tfs) {
+    overallText.textContent = 'Select at least one timeframe';
+    overallScore.textContent = '—';
+    document.getElementById('list').innerHTML = '';
+    return;
+  }
+
   overallText.textContent = 'Loading...';
   overallScore.textContent = '—';
   document.getElementById('list').innerHTML = '';
+
   try {
     const res = await fetch(`/signal/${encodeURIComponent(sym)}?timeframes=${encodeURIComponent(tfs)}`);
     const data = await res.json();
     overallText.textContent = `${data.symbol}: ${data.overall}`;
     overallScore.textContent = (data.overall_score >= 0 ? '+' : '') + Number(data.overall_score).toFixed(1);
     overallScore.classList.toggle('neg', data.overall_score < 0);
+
     const html = data.timeframes.map(t => {
       const levels = t.entry
         ? `<div class="levels">
