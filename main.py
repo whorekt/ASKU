@@ -2,22 +2,30 @@
 # pip install -r requirements.txt
 # uvicorn main:app --reload
 
-import asyncio
+import os
 from fastapi import FastAPI, Query
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional
 import pandas as pd
 import numpy as np
 
-try:
-    from tickerflow import fetch_df
-except ImportError:
-    fetch_df = None
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 app = FastAPI(title="Asku API")
-app.mount("/static", StaticFiles(directory="static"), name="static")
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def get_fetcher():
+    try:
+        from tickerflow import fetch_df
+        return fetch_df
+    except Exception as e:
+        print(f"tickerflow import failed: {e}")
+        return None
 
 
 # ============================================================
@@ -32,8 +40,8 @@ def rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/period, adjust=False).mean()
+    avg_gain = gain.ewm(alpha=1 / period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
 
@@ -46,142 +54,303 @@ def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
         (high - prev_close).abs(),
         (low - prev_close).abs()
     ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1/period, adjust=False).mean()
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
 
 
 # ============================================================
-# 2. INDICATOR VOTING
+# 2. STRUCTURE, S/R, CANDLES
 # ============================================================
 
-def vote_ema(df: pd.DataFrame) -> int:
-    if len(df) < 50:
-        return 0
-    e20 = ema(df["close"], 20).iloc[-1]
-    e50 = ema(df["close"], 50).iloc[-1]
-    return 1 if e20 > e50 else -1
+def find_swing_levels(df: pd.DataFrame, lookback: int = 5) -> dict:
+    highs = df["high"].values
+    lows = df["low"].values
+    n = len(df)
+    swing_highs, swing_lows = [], []
+
+    for i in range(lookback, n - lookback):
+        if highs[i] == max(highs[i - lookback:i + lookback + 1]):
+            swing_highs.append(round(float(highs[i]), 4))
+        if lows[i] == min(lows[i - lookback:i + lookback + 1]):
+            swing_lows.append(round(float(lows[i]), 4))
+
+    price = float(df["close"].iloc[-1])
+    res_above = [h for h in swing_highs if h > price]
+    sup_below = [l for l in swing_lows if l < price]
+
+    return {
+        "nearest_resistance": min(res_above) if res_above else None,
+        "nearest_support": max(sup_below) if sup_below else None,
+    }
 
 
-def vote_rsi(df: pd.DataFrame) -> int:
-    if len(df) < 20:
-        return 0
-    r = rsi(df["close"], 14)
-    cur, prev = r.iloc[-1], r.iloc[-2]
-    if pd.isna(cur) or pd.isna(prev):
-        return 0
-    if cur < 30 and cur > prev:
-        return 1
-    if cur > 70 and cur < prev:
-        return -1
-    if 40 <= cur <= 60:
-        return 0
-    return 1 if cur > 50 else -1
+def detect_candle_pattern(df: pd.DataFrame) -> dict:
+    if len(df) < 2:
+        return {"bullish": False, "bearish": False, "note": ""}
+
+    o, h, l, c = [float(df[x].iloc[-1]) for x in ("open", "high", "low", "close")]
+    po, ph, pl, pc = [float(df[x].iloc[-2]) for x in ("open", "high", "low", "close")]
+
+    body = abs(c - o)
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+    rng = h - l if h != l else 1e-9
+
+    if lower_wick > 2 * body and lower_wick > 0.5 * rng:
+        return {"bullish": True, "bearish": False, "note": "Bullish rejection wick"}
+    if upper_wick > 2 * body and upper_wick > 0.5 * rng:
+        return {"bullish": False, "bearish": True, "note": "Bearish rejection wick"}
+    if c > o and pc < po and c >= po and o <= pc:
+        return {"bullish": True, "bearish": False, "note": "Bullish engulfing candle"}
+    if c < o and pc > po and c <= po and o >= pc:
+        return {"bullish": False, "bearish": True, "note": "Bearish engulfing candle"}
+    if c > o and body >= 0.6 * rng and c > ph:
+        return {"bullish": True, "bearish": False, "note": "Strong bullish close above previous high"}
+    if c < o and body >= 0.6 * rng and c < pl:
+        return {"bullish": False, "bearish": True, "note": "Strong bearish close below previous low"}
+
+    return {"bullish": False, "bearish": False, "note": ""}
 
 
-def vote_volume(df: pd.DataFrame) -> int:
-    if len(df) < 20:
-        return 0
-    vol_ma = df["volume"].rolling(20).mean().iloc[-1]
-    cur_vol = df["volume"].iloc[-1]
-    if pd.isna(vol_ma) or cur_vol <= vol_ma * 1.5:
-        return 0
-    if df["close"].iloc[-1] > df["open"].iloc[-1]:
-        return 1
-    if df["close"].iloc[-1] < df["open"].iloc[-1]:
-        return -1
-    return 0
+def candle_structure(df: pd.DataFrame) -> str:
+    if len(df) < 30:
+        return "unknown"
+    recent_high = df["high"].iloc[-10:].max()
+    prev_high = df["high"].iloc[-20:-10].max()
+    recent_low = df["low"].iloc[-10:].min()
+    prev_low = df["low"].iloc[-20:-10].min()
+
+    if recent_high > prev_high and recent_low > prev_low:
+        return "bullish_structure (HH/HL)"
+    if recent_high < prev_high and recent_low < prev_low:
+        return "bearish_structure (LH/LL)"
+    return "ranging"
 
 
 # ============================================================
-# 3. TIMEFRAME ANALYSIS
+# 3. WEIGHTED CONFLUENCE ENGINE (0–9, threshold 6)
 # ============================================================
 
 TIMEFRAME_WEIGHTS = {
-    "1w": 2.0, "1M": 2.0,
-    "1d": 2.0,
-    "4h": 1.5,
-    "1h": 1.0,
-    "15m": 0.5,
-    "5m": 0.5,
-    "1m": 0.25,
+    "1M": 2.0, "1w": 2.0, "3d": 1.75, "1d": 2.0,
+    "12h": 1.5, "6h": 1.5, "4h": 1.5, "2h": 1.25,
+    "1h": 1.0, "30m": 0.75, "15m": 0.5, "5m": 0.5,
+    "3m": 0.35, "1m": 0.25,
 }
+
+HTF_GATE = {
+    "1M": "1w", "1w": "1M", "1d": "1w", "4h": "1d",
+    "1h": "4h", "15m": "1h", "5m": "15m", "1m": "5m",
+}
+
+CONFLUENCE_THRESHOLD = 6
+
+
+def empty_result(tf: str, signal: str, text: str) -> dict:
+    return {
+        "timeframe": tf, "signal": signal, "strength": "NONE",
+        "raw_score": 0, "weighted_score": 0.0, "reasons": [],
+        "entry": None, "stop_loss": None, "target_1": None,
+        "target_2": None, "risk_reward": None,
+        "price": None, "change_pct": None,
+        "support": None, "resistance": None,
+        "candle_note": "", "context": "trend", "text": text,
+    }
 
 
 def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
-    if df is None or len(df) < 30:
+    if df is None or len(df) < 50:
+        return empty_result(tf, "NO_DATA", f"{tf}: insufficient data")
+
+    try:
+        df = df.rename(columns={c: str(c).lower() for c in df.columns})
+        if not {"open", "high", "low", "close", "volume"}.issubset(df.columns):
+            return empty_result(tf, "ERROR", f"{tf}: missing OHLCV columns")
+
+        close = df["close"]
+        price = float(close.iloc[-1])
+        prev_price = float(close.iloc[-2])
+        change_pct = ((price - prev_price) / prev_price) * 100 if prev_price else 0
+
+        e20_s = ema(close, 20)
+        e50_s = ema(close, 50)
+        e20 = float(e20_s.iloc[-1])
+        e50 = float(e50_s.iloc[-1])
+        e50_prev = float(e50_s.iloc[-6]) if len(e50_s) >= 6 else e50
+
+        rsi_s = rsi(close, 14)
+        r = float(rsi_s.iloc[-1]) if not pd.isna(rsi_s.iloc[-1]) else 50.0
+
+        a_s = atr(df, 14)
+        a = float(a_s.iloc[-1]) if not pd.isna(a_s.iloc[-1]) else price * 0.01
+        if a <= 0:
+            a = price * 0.01
+
+        vol_ma = float(df["volume"].rolling(20).mean().iloc[-1]) if len(df) >= 20 else 0
+        cur_vol = float(df["volume"].iloc[-1])
+        vol_surge = vol_ma > 0 and cur_vol > 1.5 * vol_ma
+
+        sr = find_swing_levels(df)
+        nearest_sup = sr["nearest_support"]
+        nearest_res = sr["nearest_resistance"]
+
+        candle = detect_candle_pattern(df)
+        struct = candle_structure(df)
+
+        atr_pct = (a / price) * 100
+        atr_ma_series = a_s.rolling(20).mean()
+        atr_ma = float(atr_ma_series.iloc[-1]) if len(atr_ma_series) >= 20 and not pd.isna(atr_ma_series.iloc[-1]) else a
+
+        base_reasons = []
+        base_reasons.append("EMA20 > EMA50" if e20 > e50 else "EMA20 < EMA50")
+        base_reasons.append(f"RSI {r:.1f}")
+        base_reasons.append(struct)
+        if candle["note"]:
+            base_reasons.append(candle["note"])
+        if nearest_res:
+            base_reasons.append(f"Resistance {nearest_res} (+{((nearest_res - price) / price) * 100:.2f}%)")
+        if nearest_sup:
+            base_reasons.append(f"Support {nearest_sup} (-{((price - nearest_sup) / price) * 100:.2f}%)")
+
+        if atr_pct < 0.2:
+            return {
+                **empty_result(tf, "WAIT", f"{tf}: WAIT — dead market (ATR < 0.2%)"),
+                "reasons": base_reasons + ["⚠ Volatility too low"],
+                "price": round(price, 4), "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+            }
+        if atr_ma > 0 and a > 3 * atr_ma:
+            return {
+                **empty_result(tf, "WAIT", f"{tf}: WAIT — volatility spike (news chaos)"),
+                "reasons": base_reasons + ["⚠ ATR > 3× average"],
+                "price": round(price, 4), "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+            }
+
+        risk_dist = min(1.5 * a, price * 0.05)
+
+        long_score = 0
+        long_layers = []
+        ema_slope_up = e50 > e50_prev
+        if e20 > e50 and ema_slope_up:
+            long_score += 2; long_layers.append("EMA trend + slope up (+2)")
+        if 45 <= r <= 65:
+            long_score += 1; long_layers.append("RSI 45–65 (+1)")
+        if struct.startswith("bullish"):
+            long_score += 1; long_layers.append("bullish structure (+1)")
+        if candle["bullish"]:
+            long_score += 1; long_layers.append("bullish candle (+1)")
+        if vol_surge:
+            long_score += 1; long_layers.append("volume > 1.5× (+1)")
+
+        near_support = nearest_sup is not None and ((price - nearest_sup) / price) <= 0.015
+        breaking_out = nearest_res is not None and price > nearest_res
+        if near_support or breaking_out:
+            long_score += 2; long_layers.append("near support/breakout (+2)")
+
+        if nearest_res is None or breaking_out:
+            long_score += 1; long_layers.append("open room to target (+1)")
+        else:
+            est_stop = nearest_sup * 0.997 if near_support and nearest_sup else price - risk_dist
+            est_risk = max(price - est_stop, 1e-9)
+            if (nearest_res - price) >= 1.5 * est_risk:
+                long_score += 1; long_layers.append("room ≥ 1.5R (+1)")
+
+        short_score = 0
+        short_layers = []
+        ema_slope_dn = e50 < e50_prev
+        if e20 < e50 and ema_slope_dn:
+            short_score += 2; short_layers.append("EMA trend + slope down (+2)")
+        if 35 <= r <= 55:
+            short_score += 1; short_layers.append("RSI 35–55 (+1)")
+        if struct.startswith("bearish"):
+            short_score += 1; short_layers.append("bearish structure (+1)")
+        if candle["bearish"]:
+            short_score += 1; short_layers.append("bearish candle (+1)")
+        if vol_surge:
+            short_score += 1; short_layers.append("volume > 1.5× (+1)")
+
+        near_resistance = nearest_res is not None and ((nearest_res - price) / price) <= 0.015
+        breaking_down = nearest_sup is not None and price < nearest_sup
+        if near_resistance or breaking_down:
+            short_score += 2; short_layers.append("near resistance/breakdown (+2)")
+
+        if nearest_sup is None or breaking_down:
+            short_score += 1; short_layers.append("open room to target (+1)")
+        else:
+            est_stop_s = nearest_res * 1.003 if near_resistance and nearest_res else price + risk_dist
+            est_risk_s = max(est_stop_s - price, 1e-9)
+            if (price - nearest_sup) >= 1.5 * est_risk_s:
+                short_score += 1; short_layers.append("room ≥ 1.5R (+1)")
+
+        if long_score >= CONFLUENCE_THRESHOLD and long_score > short_score:
+            entry = round(price, 4)
+            stop = round(nearest_sup * 0.997, 4) if near_support and nearest_sup else round(entry - risk_dist, 4)
+            if stop >= entry:
+                stop = round(entry - risk_dist, 4)
+            risk = entry - stop
+            if nearest_res and nearest_res > entry and (nearest_res - entry) >= 1.5 * risk:
+                t1 = round(nearest_res, 4)
+                t2 = round(nearest_res + 1.5 * risk, 4)
+            else:
+                t1 = round(entry + 1.5 * risk, 4)
+                t2 = round(entry + 2.5 * risk, 4)
+            rr = round((t1 - entry) / risk, 2) if risk > 0 else None
+            strength = "HIGH" if long_score >= 8 else "MEDIUM"
+            raw_score = long_score - 2
+            weighted = raw_score * TIMEFRAME_WEIGHTS.get(tf, 1.0)
+            return {
+                "timeframe": tf, "signal": "LONG", "strength": strength,
+                "raw_score": raw_score, "weighted_score": round(weighted, 2),
+                "reasons": base_reasons + [f"Confluence {long_score}/9"] + long_layers,
+                "entry": entry, "stop_loss": stop, "target_1": t1, "target_2": t2,
+                "risk_reward": rr, "price": round(price, 4),
+                "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+                "candle_note": candle["note"], "context": "trend",
+                "text": f"{tf}: LONG ({strength}) — confluence {long_score}/9",
+            }
+
+        if short_score >= CONFLUENCE_THRESHOLD and short_score > long_score:
+            entry = round(price, 4)
+            stop = round(nearest_res * 1.003, 4) if near_resistance and nearest_res else round(entry + risk_dist, 4)
+            if stop <= entry:
+                stop = round(entry + risk_dist, 4)
+            risk = stop - entry
+            if nearest_sup and nearest_sup < entry and (entry - nearest_sup) >= 1.5 * risk:
+                t1 = round(nearest_sup, 4)
+                t2 = round(max(nearest_sup - 1.5 * risk, 0), 4)
+            else:
+                t1 = round(max(entry - 1.5 * risk, 0), 4)
+                t2 = round(max(entry - 2.5 * risk, 0), 4)
+            rr = round((entry - t1) / risk, 2) if risk > 0 else None
+            strength = "HIGH" if short_score >= 8 else "MEDIUM"
+            raw_score = -(short_score - 2)
+            weighted = raw_score * TIMEFRAME_WEIGHTS.get(tf, 1.0)
+            return {
+                "timeframe": tf, "signal": "SHORT", "strength": strength,
+                "raw_score": raw_score, "weighted_score": round(weighted, 2),
+                "reasons": base_reasons + [f"Confluence {short_score}/9"] + short_layers,
+                "entry": entry, "stop_loss": stop, "target_1": t1, "target_2": t2,
+                "risk_reward": rr, "price": round(price, 4),
+                "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+                "candle_note": candle["note"], "context": "trend",
+                "text": f"{tf}: SHORT ({strength}) — confluence {short_score}/9",
+            }
+
+        best = max(long_score, short_score)
         return {
-            "timeframe": tf, "signal": "NO_DATA", "strength": "NONE",
-            "raw_score": 0, "weighted_score": 0, "reasons": [],
-            "entry": None, "stop_loss": None, "target_1": None,
-            "target_2": None, "risk_reward": None,
-            "text": f"{tf}: insufficient data",
+            **empty_result(tf, "WAIT", f"{tf}: WAIT — confluence {best}/9 (need {CONFLUENCE_THRESHOLD})"),
+            "reasons": base_reasons + [
+                f"Confluence: LONG {long_score}/9, SHORT {short_score}/9 (need {CONFLUENCE_THRESHOLD})"
+            ],
+            "price": round(price, 4),
+            "change_pct": round(change_pct, 2),
+            "support": nearest_sup, "resistance": nearest_res,
         }
 
-    ema_v = vote_ema(df)
-    rsi_v = vote_rsi(df)
-    vol_v = vote_volume(df)
-
-    reasons = []
-    if ema_v == 1:
-        reasons.append("EMA20 > EMA50 (trend bullish)")
-    elif ema_v == -1:
-        reasons.append("EMA20 < EMA50 (trend bearish)")
-
-    r = rsi(df["close"], 14).iloc[-1]
-    if rsi_v == 1 and r < 30:
-        reasons.append(f"RSI {r:.1f} oversold rebound")
-    elif rsi_v == -1 and r > 70:
-        reasons.append(f"RSI {r:.1f} overbought pullback")
-    else:
-        reasons.append(f"RSI {r:.1f}")
-
-    if vol_v != 0:
-        reasons.append("volume > 1.5x average")
-
-    raw_score = ema_v * 2 + rsi_v * 1 + vol_v * 1
-    weighted = raw_score * TIMEFRAME_WEIGHTS.get(tf, 1.0)
-
-    a = atr(df, 14).iloc[-1]
-    price = df["close"].iloc[-1]
-    entry = stop = t1 = t2 = rr = None
-    signal = "NEUTRAL"
-
-    if raw_score >= 3:
-        signal = "LONG"
-    elif raw_score <= -3:
-        signal = "SHORT"
-
-    if signal == "LONG":
-        entry = round(price, 4)
-        stop = round(price - 1.5 * a, 4)
-        risk = entry - stop
-        t1 = round(entry + 1.5 * risk, 4)
-        t2 = round(entry + 2.5 * risk, 4)
-        rr = 1.5
-    elif signal == "SHORT":
-        entry = round(price, 4)
-        stop = round(price + 1.5 * a, 4)
-        risk = stop - entry
-        t1 = round(entry - 1.5 * risk, 4)
-        t2 = round(entry - 2.5 * risk, 4)
-        rr = 1.5
-
-    strength = "HIGH" if abs(raw_score) >= 4 else ("MEDIUM" if abs(raw_score) >= 3 else "NONE")
-    text = f"{tf}: {signal} ({strength}) — " + "; ".join(reasons) if reasons else f"{tf}: {signal}"
-
-    return {
-        "timeframe": tf,
-        "signal": signal,
-        "strength": strength,
-        "raw_score": raw_score,
-        "weighted_score": round(weighted, 2),
-        "reasons": reasons,
-        "entry": entry,
-        "stop_loss": stop,
-        "target_1": t1,
-        "target_2": t2,
-        "risk_reward": rr,
-        "text": text,
-    }
+    except Exception as e:
+        return empty_result(tf, "ERROR", f"{tf}: analyze failed — {str(e)[:80]}")
 
 
 # ============================================================
@@ -200,6 +369,12 @@ class TimeframeResult(BaseModel):
     target_1: Optional[float] = None
     target_2: Optional[float] = None
     risk_reward: Optional[float] = None
+    price: Optional[float] = None
+    change_pct: Optional[float] = None
+    support: Optional[float] = None
+    resistance: Optional[float] = None
+    candle_note: Optional[str] = ""
+    context: Optional[str] = "trend"
     text: str
 
 
@@ -210,14 +385,19 @@ class SignalResponse(BaseModel):
     overall_score: float
 
 
+# ============================================================
+# 5. ROUTES
+# ============================================================
+
 @app.get("/signal/{symbol}", response_model=SignalResponse)
 async def get_signal(
     symbol: str,
-    timeframes: str = Query(default="15m,1h,4h,1d", description="comma-separated"),
+    timeframes: str = Query(default="15m,1h,4h,1d"),
 ):
     tf_list = [t.strip() for t in timeframes.split(",")]
     results = []
 
+    fetch_df = get_fetcher()
     if fetch_df is None:
         return SignalResponse(
             symbol=symbol, timeframes=[],
@@ -226,16 +406,25 @@ async def get_signal(
 
     for tf in tf_list:
         try:
-            df = await fetch_df(symbol, tf, limit=100)
+            df = await fetch_df(symbol, tf, limit=120)
             results.append(analyze_timeframe(df, tf))
         except Exception as e:
-            results.append({
-                "timeframe": tf, "signal": "ERROR", "strength": "NONE",
-                "raw_score": 0, "weighted_score": 0, "reasons": [],
-                "entry": None, "stop_loss": None, "target_1": None,
-                "target_2": None, "risk_reward": None,
-                "text": f"{tf}: fetch failed — {str(e)[:60]}",
-            })
+            results.append(empty_result(tf, "ERROR", f"{tf}: fetch failed — {str(e)[:80]}"))
+
+    sig_map = {r["timeframe"]: r["signal"] for r in results}
+    for r in results:
+        tf = r["timeframe"]
+        htf = HTF_GATE.get(tf)
+        if htf and htf in sig_map and r["signal"] in ("LONG", "SHORT"):
+            htf_sig = sig_map[htf]
+            if htf_sig == "SHORT" and r["signal"] == "LONG":
+                r["context"] = "counter-trend bounce"
+                r["reasons"].append(f"⚠ Counter-trend bounce: {htf} bearish")
+                r["weighted_score"] = round(r["weighted_score"] * 0.25, 2)
+            elif htf_sig == "LONG" and r["signal"] == "SHORT":
+                r["context"] = "counter-trend pullback"
+                r["reasons"].append(f"⚠ Counter-trend pullback: {htf} bullish")
+                r["weighted_score"] = round(r["weighted_score"] * 0.25, 2)
 
     total = sum(r.get("weighted_score", 0) for r in results)
 
@@ -258,6 +447,14 @@ async def get_signal(
     )
 
 
+@app.get("/health")
+async def health():
+    return {"status": "ok", "tickerflow_installed": get_fetcher() is not None}
+
+
 @app.get("/")
 async def root():
-    return FileResponse("static/index.html")
+    index = os.path.join(STATIC_DIR, "index.html")
+    if os.path.isfile(index):
+        return FileResponse(index)
+    return JSONResponse(status_code=500, content={"error": "index.html missing"})
