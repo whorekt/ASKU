@@ -46,6 +46,18 @@ def rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
+def stoch_rsi(series: pd.Series, rsi_period: int = 14, stoch_period: int = 14, smooth_k: int = 3, smooth_d: int = 3):
+    """Stochastic RSI returning (%K, %D)."""
+    r = rsi(series, rsi_period)
+    min_r = r.rolling(stoch_period).min()
+    max_r = r.rolling(stoch_period).max()
+    denom = (max_r - min_r).replace(0, np.nan)
+    raw_k = 100 * (r - min_r) / denom
+    k = raw_k.rolling(smooth_k).mean()
+    d = k.rolling(smooth_d).mean()
+    return k, d
+
+
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     high, low, close = df["high"], df["low"], df["close"]
     prev_close = close.shift(1)
@@ -127,7 +139,7 @@ def candle_structure(df: pd.DataFrame) -> str:
 
 
 # ============================================================
-# 3. WEIGHTED CONFLUENCE ENGINE (0–9, threshold 6)
+# 3. WEIGHTED CONFLUENCE ENGINE (0–11, threshold 7)
 # ============================================================
 
 TIMEFRAME_WEIGHTS = {
@@ -142,7 +154,7 @@ HTF_GATE = {
     "1h": "4h", "15m": "1h", "5m": "15m", "1m": "5m",
 }
 
-CONFLUENCE_THRESHOLD = 6
+CONFLUENCE_THRESHOLD = 7  # now out of 11
 
 
 def empty_result(tf: str, signal: str, text: str) -> dict:
@@ -180,6 +192,12 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
         rsi_s = rsi(close, 14)
         r = float(rsi_s.iloc[-1]) if not pd.isna(rsi_s.iloc[-1]) else 50.0
 
+        # Stochastic RSI
+        k_s, d_s = stoch_rsi(close)
+        stoch_k = float(k_s.iloc[-1]) if not pd.isna(k_s.iloc[-1]) else 50.0
+        stoch_d = float(d_s.iloc[-1]) if not pd.isna(d_s.iloc[-1]) else 50.0
+        stoch_k_prev = float(k_s.iloc[-2]) if len(k_s) >= 2 and not pd.isna(k_s.iloc[-2]) else stoch_k
+
         a_s = atr(df, 14)
         a = float(a_s.iloc[-1]) if not pd.isna(a_s.iloc[-1]) else price * 0.01
         if a <= 0:
@@ -203,6 +221,7 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
         base_reasons = []
         base_reasons.append("EMA20 > EMA50" if e20 > e50 else "EMA20 < EMA50")
         base_reasons.append(f"RSI {r:.1f}")
+        base_reasons.append(f"StochRSI K {stoch_k:.1f} / D {stoch_d:.1f}")
         base_reasons.append(struct)
         if candle["note"]:
             base_reasons.append(candle["note"])
@@ -228,13 +247,26 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
 
         risk_dist = min(1.5 * a, price * 0.05)
 
+        near_support = nearest_sup is not None and ((price - nearest_sup) / price) <= 0.015
+        breaking_out = nearest_res is not None and price > nearest_res
+        res_too_close = nearest_res is not None and ((nearest_res - price) / price) < 0.012 and not breaking_out
+
+        near_resistance = nearest_res is not None and ((nearest_res - price) / price) <= 0.015
+        breaking_down = nearest_sup is not None and price < nearest_sup
+        sup_too_close = nearest_sup is not None and ((price - nearest_sup) / price) < 0.012 and not breaking_down
+
+        # ---------- LONG confluence (0–11) ----------
         long_score = 0
         long_layers = []
+
         ema_slope_up = e50 > e50_prev
         if e20 > e50 and ema_slope_up:
             long_score += 2; long_layers.append("EMA trend + slope up (+2)")
         if 45 <= r <= 65:
             long_score += 1; long_layers.append("RSI 45–65 (+1)")
+        # Stochastic RSI bullish: K > D and K rising from oversold zone
+        if stoch_k > stoch_d and stoch_k < 80 and stoch_k > stoch_k_prev:
+            long_score += 1; long_layers.append("StochRSI bullish cross (+1)")
         if struct.startswith("bullish"):
             long_score += 1; long_layers.append("bullish structure (+1)")
         if candle["bullish"]:
@@ -242,9 +274,8 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
         if vol_surge:
             long_score += 1; long_layers.append("volume > 1.5× (+1)")
 
-        near_support = nearest_sup is not None and ((price - nearest_sup) / price) <= 0.015
-        breaking_out = nearest_res is not None and price > nearest_res
-        if near_support or breaking_out:
+        # near support/breakout — blocked by bearish candle or resistance too close
+        if (near_support or breaking_out) and not candle["bearish"] and not res_too_close:
             long_score += 2; long_layers.append("near support/breakout (+2)")
 
         if nearest_res is None or breaking_out:
@@ -255,13 +286,18 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
             if (nearest_res - price) >= 1.5 * est_risk:
                 long_score += 1; long_layers.append("room ≥ 1.5R (+1)")
 
+        # ---------- SHORT confluence (0–11) ----------
         short_score = 0
         short_layers = []
+
         ema_slope_dn = e50 < e50_prev
         if e20 < e50 and ema_slope_dn:
             short_score += 2; short_layers.append("EMA trend + slope down (+2)")
         if 35 <= r <= 55:
             short_score += 1; short_layers.append("RSI 35–55 (+1)")
+        # Stochastic RSI bearish: K < D and K falling from overbought zone
+        if stoch_k < stoch_d and stoch_k > 20 and stoch_k < stoch_k_prev:
+            short_score += 1; short_layers.append("StochRSI bearish cross (+1)")
         if struct.startswith("bearish"):
             short_score += 1; short_layers.append("bearish structure (+1)")
         if candle["bearish"]:
@@ -269,9 +305,7 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
         if vol_surge:
             short_score += 1; short_layers.append("volume > 1.5× (+1)")
 
-        near_resistance = nearest_res is not None and ((nearest_res - price) / price) <= 0.015
-        breaking_down = nearest_sup is not None and price < nearest_sup
-        if near_resistance or breaking_down:
+        if (near_resistance or breaking_down) and not candle["bullish"] and not sup_too_close:
             short_score += 2; short_layers.append("near resistance/breakdown (+2)")
 
         if nearest_sup is None or breaking_down:
@@ -282,8 +316,34 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
             if (price - nearest_sup) >= 1.5 * est_risk_s:
                 short_score += 1; short_layers.append("room ≥ 1.5R (+1)")
 
+        # ---------- Decide ----------
+        # Hard block: resistance too close → LONG not allowed (unless breaking out)
+        if res_too_close and long_score >= CONFLUENCE_THRESHOLD and long_score > short_score:
+            return {
+                **empty_result(tf, "WAIT",
+                    f"{tf}: WAIT — resistance {nearest_res} only +{((nearest_res - price) / price) * 100:.2f}% away"),
+                "reasons": base_reasons + [
+                    f"⚠ Resistance {nearest_res} only +{((nearest_res - price) / price) * 100:.2f}% away — wait for pullback to support or breakout above resistance"
+                ],
+                "price": round(price, 4), "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+            }
+
+        # Hard block: support too close → SHORT not allowed (unless breaking down)
+        if sup_too_close and short_score >= CONFLUENCE_THRESHOLD and short_score > long_score:
+            return {
+                **empty_result(tf, "WAIT",
+                    f"{tf}: WAIT — support {nearest_sup} only -{((price - nearest_sup) / price) * 100:.2f}% away"),
+                "reasons": base_reasons + [
+                    f"⚠ Support {nearest_sup} only -{((price - nearest_sup) / price) * 100:.2f}% away — wait for bounce or breakdown below support"
+                ],
+                "price": round(price, 4), "change_pct": round(change_pct, 2),
+                "support": nearest_sup, "resistance": nearest_res,
+            }
+
         if long_score >= CONFLUENCE_THRESHOLD and long_score > short_score:
-            entry = round(price, 4)
+            # Entry at structure: support if near_support, else current price (breakout)
+            entry = round(nearest_sup, 4) if near_support and nearest_sup and not breaking_out else round(price, 4)
             stop = round(nearest_sup * 0.997, 4) if near_support and nearest_sup else round(entry - risk_dist, 4)
             if stop >= entry:
                 stop = round(entry - risk_dist, 4)
@@ -295,23 +355,23 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
                 t1 = round(entry + 1.5 * risk, 4)
                 t2 = round(entry + 2.5 * risk, 4)
             rr = round((t1 - entry) / risk, 2) if risk > 0 else None
-            strength = "HIGH" if long_score >= 8 else "MEDIUM"
-            raw_score = long_score - 2
+            strength = "HIGH" if long_score >= 9 else "MEDIUM"
+            raw_score = long_score - 3
             weighted = raw_score * TIMEFRAME_WEIGHTS.get(tf, 1.0)
             return {
                 "timeframe": tf, "signal": "LONG", "strength": strength,
                 "raw_score": raw_score, "weighted_score": round(weighted, 2),
-                "reasons": base_reasons + [f"Confluence {long_score}/9"] + long_layers,
+                "reasons": base_reasons + [f"Confluence {long_score}/11"] + long_layers,
                 "entry": entry, "stop_loss": stop, "target_1": t1, "target_2": t2,
                 "risk_reward": rr, "price": round(price, 4),
                 "change_pct": round(change_pct, 2),
                 "support": nearest_sup, "resistance": nearest_res,
                 "candle_note": candle["note"], "context": "trend",
-                "text": f"{tf}: LONG ({strength}) — confluence {long_score}/9",
+                "text": f"{tf}: LONG ({strength}) — confluence {long_score}/11",
             }
 
         if short_score >= CONFLUENCE_THRESHOLD and short_score > long_score:
-            entry = round(price, 4)
+            entry = round(nearest_res, 4) if near_resistance and nearest_res and not breaking_down else round(price, 4)
             stop = round(nearest_res * 1.003, 4) if near_resistance and nearest_res else round(entry + risk_dist, 4)
             if stop <= entry:
                 stop = round(entry + risk_dist, 4)
@@ -323,26 +383,26 @@ def analyze_timeframe(df: pd.DataFrame, tf: str) -> dict:
                 t1 = round(max(entry - 1.5 * risk, 0), 4)
                 t2 = round(max(entry - 2.5 * risk, 0), 4)
             rr = round((entry - t1) / risk, 2) if risk > 0 else None
-            strength = "HIGH" if short_score >= 8 else "MEDIUM"
-            raw_score = -(short_score - 2)
+            strength = "HIGH" if short_score >= 9 else "MEDIUM"
+            raw_score = -(short_score - 3)
             weighted = raw_score * TIMEFRAME_WEIGHTS.get(tf, 1.0)
             return {
                 "timeframe": tf, "signal": "SHORT", "strength": strength,
                 "raw_score": raw_score, "weighted_score": round(weighted, 2),
-                "reasons": base_reasons + [f"Confluence {short_score}/9"] + short_layers,
+                "reasons": base_reasons + [f"Confluence {short_score}/11"] + short_layers,
                 "entry": entry, "stop_loss": stop, "target_1": t1, "target_2": t2,
                 "risk_reward": rr, "price": round(price, 4),
                 "change_pct": round(change_pct, 2),
                 "support": nearest_sup, "resistance": nearest_res,
                 "candle_note": candle["note"], "context": "trend",
-                "text": f"{tf}: SHORT ({strength}) — confluence {short_score}/9",
+                "text": f"{tf}: SHORT ({strength}) — confluence {short_score}/11",
             }
 
         best = max(long_score, short_score)
         return {
-            **empty_result(tf, "WAIT", f"{tf}: WAIT — confluence {best}/9 (need {CONFLUENCE_THRESHOLD})"),
+            **empty_result(tf, "WAIT", f"{tf}: WAIT — confluence {best}/11 (need {CONFLUENCE_THRESHOLD})"),
             "reasons": base_reasons + [
-                f"Confluence: LONG {long_score}/9, SHORT {short_score}/9 (need {CONFLUENCE_THRESHOLD})"
+                f"Confluence: LONG {long_score}/11, SHORT {short_score}/11 (need {CONFLUENCE_THRESHOLD})"
             ],
             "price": round(price, 4),
             "change_pct": round(change_pct, 2),
