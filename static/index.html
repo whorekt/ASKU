@@ -58,7 +58,7 @@
     border-left: 4px solid var(--gray); border-radius: 10px; padding: 12px 14px; }
   .card.LONG { border-left-color: var(--green); }
   .card.SHORT { border-left-color: var(--red); }
-  .card.NEUTRAL { border-left-color: var(--gray); }
+  .card.WAIT, .card.NEUTRAL, .card.ERROR, .card.NO_DATA { border-left-color: var(--amber); }
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
   .tf { font-weight: 800; font-size: .95rem; background: var(--panel-2);
     padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); }
@@ -66,7 +66,7 @@
     padding: 3px 8px; border-radius: 6px; text-transform: uppercase; }
   .tag.LONG { background: rgba(34,197,94,.15); color: var(--green); }
   .tag.SHORT { background: rgba(239,68,68,.15); color: var(--red); }
-  .tag.NEUTRAL { background: rgba(107,114,128,.2); color: #9ca3af; }
+  .tag.WAIT, .tag.NEUTRAL { background: rgba(245,158,11,.2); color: #fcd34d; }
   .tag.HIGH { background: rgba(34,197,94,.25); color: #86efac; }
   .tag.MEDIUM { background: rgba(245,158,11,.2); color: #fcd34d; }
   .tag.NONE { background: rgba(107,114,128,.2); color: #9ca3af; }
@@ -76,6 +76,12 @@
   .lvl { background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
   .lvl .k { font-size: .65rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
   .lvl .v { font-size: .85rem; font-weight: 700; margin-top: 2px; }
+  .sr-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center;
+    font-size: .78rem; color: var(--muted); margin-top: 10px; padding-top: 8px;
+    border-top: 1px solid var(--border); }
+  .sr-row b { color: var(--text); font-weight: 700; }
+  .bounce-badge { color: #fcd34d; font-weight: 700; background: rgba(245,158,11,.18);
+    padding: 2px 8px; border-radius: 6px; font-size: .7rem; }
   .bar { height: 6px; border-radius: 3px; background: var(--panel-2); margin-top: 8px; overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--green); }
   .bar.neg > i { background: var(--red); }
@@ -106,9 +112,13 @@
       <div class="tf-chip on" data-tf="1m">1m</div>
       <div class="tf-chip" data-tf="5m">5m</div>
       <div class="tf-chip on" data-tf="15m">15m</div>
+      <div class="tf-chip on" data-tf="30m">30m</div>
       <div class="tf-chip on" data-tf="1h">1h</div>
+      <div class="tf-chip" data-tf="2h">2h</div>
       <div class="tf-chip on" data-tf="4h">4h</div>
+      <div class="tf-chip" data-tf="12h">12h</div>
       <div class="tf-chip on" data-tf="1d">1d</div>
+      <div class="tf-chip" data-tf="3d">3d</div>
       <div class="tf-chip" data-tf="1w">1w</div>
       <div class="tf-chip" data-tf="1M">1M</div>
     </div>
@@ -124,11 +134,10 @@
 
   <div class="grid" id="list"></div>
 
-  <footer>Asku · preview of live signals</footer>
+  <footer>Asku · signals are informational, not financial advice</footer>
 </div>
 
 <script>
-// Toggle chips
 document.querySelectorAll('.tf-chip').forEach(chip => {
   chip.addEventListener('click', () => chip.classList.toggle('on'));
 });
@@ -140,25 +149,25 @@ function selectedTimeframes() {
 }
 
 async function go() {
-  const sym = document.getElementById('sym').value.trim();
+  const sym = document.getElementById('sym').value.trim().toUpperCase();
   const tfs = selectedTimeframes();
   const overallText = document.getElementById('overall-text');
   const overallScore = document.getElementById('overall-score');
+  const listEl = document.getElementById('list');
 
-  if (!tfs) {
-    overallText.textContent = 'Select at least one timeframe';
-    overallScore.textContent = '—';
-    document.getElementById('list').innerHTML = '';
-    return;
-  }
+  if (!sym) { overallText.textContent = 'Enter a symbol'; return; }
+  if (!tfs) { overallText.textContent = 'Select at least one timeframe'; return; }
 
   overallText.textContent = 'Loading...';
   overallScore.textContent = '—';
-  document.getElementById('list').innerHTML = '';
+  overallScore.classList.remove('neg');
+  listEl.innerHTML = '';
 
   try {
     const res = await fetch(`/signal/${encodeURIComponent(sym)}?timeframes=${encodeURIComponent(tfs)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+
     overallText.textContent = `${data.symbol}: ${data.overall}`;
     overallScore.textContent = (data.overall_score >= 0 ? '+' : '') + Number(data.overall_score).toFixed(1);
     overallScore.classList.toggle('neg', data.overall_score < 0);
@@ -172,8 +181,15 @@ async function go() {
              <div class="lvl"><div class="k">T2</div><div class="v">${t.target_2}</div></div>
            </div>`
         : '';
-      const pct = Math.min(100, Math.abs(t.weighted_score || 0) / 8 * 100);
+      const pct = Math.min(100, Math.abs(t.weighted_score || 0) / 10 * 100);
       const bar = `<div class="bar ${(t.weighted_score || 0) < 0 ? 'neg' : ''}"><i style="width:${pct}%"></i></div>`;
+      const srRow = (t.support || t.resistance || t.context === 'counter-trend bounce')
+        ? `<div class="sr-row">
+             ${t.support ? `<span>Support: <b>${t.support}</b></span>` : ''}
+             ${t.resistance ? `<span>Resistance: <b>${t.resistance}</b></span>` : ''}
+             ${t.context === 'counter-trend bounce' ? `<span class="bounce-badge">⚠ BOUNCE</span>` : ''}
+           </div>`
+        : '';
       return `
         <div class="card ${t.signal}">
           <div class="card-head">
@@ -181,14 +197,16 @@ async function go() {
             <span class="tag ${t.signal}">${t.signal}</span>
             <span class="tag ${t.strength || 'NONE'}">${t.strength || ''}</span>
           </div>
-          <div class="reason">${(t.reasons || []).map(r => `<b>•</b> ${r}`).join(' &nbsp; ')}</div>
+          <div class="reason">${(t.reasons || []).filter(r => r && r.trim()).map(r => `<b>•</b> ${r}`).join(' &nbsp; ')}</div>
           ${bar}
           ${levels}
+          ${srRow}
         </div>`;
     }).join('');
-    document.getElementById('list').innerHTML = html;
+    listEl.innerHTML = html;
   } catch (e) {
     overallText.textContent = 'Error: ' + e.message;
+    listEl.innerHTML = '';
   }
 }
 </script>
